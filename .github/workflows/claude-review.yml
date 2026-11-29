@@ -1,0 +1,53 @@
+name: Claude PR review
+
+# Claude reviews every pull request automatically (bugs, security, code style)
+# and posts its findings as PR comments in Finnish before you look at it.
+# The review itself is .github/scripts/claude_review.py. It calls the Claude API
+# directly, so usage is paid from the organization's API credits.
+# Authentication: Workload Identity Federation, so no API key is stored anywhere.
+# The Console federation rule only accepts runs of a workflow named "Claude PR review"
+# started by the owner. Pull requests from forks are skipped.
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write # lets the job request the OIDC token that is exchanged for a short-lived Claude API token
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the Claude SDK
+        run: pip install --quiet "anthropic>=2.14,<3"
+
+      - name: Claude review
+        run: python .github/scripts/claude_review.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVIEW_MODEL: claude-sonnet-5-5
+          # Workload Identity Federation. These are identifiers, not secrets.
+          WIF_RULE_ID: fdrl_01U2F9U33BwxB7Qyw3gR2nEZ
+          WIF_ORGANIZATION_ID: ffb033be-a35e-4007-afcf-e9b371ee8f54
+          WIF_SERVICE_ACCOUNT_ID: svac_01JdLoz1HiaYktTyG2CBkJnQ
+          WIF_WORKSPACE_ID: wrkspc_01JYkMjDXQ7ffE6eLb29ViFz
