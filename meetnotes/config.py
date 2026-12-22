@@ -51,6 +51,8 @@ class Config:
     transcribe_mode: str = "mixed"     # mixed = one Whisper pass, speaker from channel loudness (half the CPU)
                                        # separate = one pass per channel (twice the CPU)
     safe_word: str = "omerta"          # say this and listening stops for the rest of the meeting ("" = off)
+    identify_speakers: bool = True     # tell the other participants apart by voice after the meeting
+    fast_safe_word: bool = True        # a small model listens to your mic so the word acts in ~2-4 s
     safe_word_action: str = "stop"     # stop = keep notes of what came before | discard = delete the whole meeting
     dedupe_echo: bool = True           # drop "Me" lines that are just the speakers leaking into the mic
     mic_gate: bool = False             # also mute the mic while only others talk (for laptop speakers)

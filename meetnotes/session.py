@@ -183,6 +183,7 @@ class MeetingSession:
         self.dir = meeting_dir(cfg.notes_root, self.started_at, self.title)
         self.transcript = Transcript(self.dir / "transcript.md")
         self.transcriber = transcriber or AdaptiveTranscriber(cfg)
+        self._own_transcriber = transcriber is None  # the fast safe word only goes with the real speech engine
         self.is_paused = is_paused or (lambda: False)
         self.on_segment = on_segment
         self._jobs: "queue.Queue[ChunkJob | None]" = queue.Queue()
@@ -203,6 +204,11 @@ class MeetingSession:
         self.safe_word_at: float | None = None  # meeting time the safe word was said
         self.phase = "recording"   # recording | transcribing | video | notes
         self._abandon = threading.Event()   # "stop waiting" pressed while finishing
+        from .spotter import RecentAudio
+        self.recent = RecentAudio()        # last seconds of audio for the safe word spotter
+        self.spotter = None
+        self._spot_cut: float | None = None  # set by the spotter, applied by the capture thread
+        self._spot_marked = False
         self.abandoned_backlog = 0.0
         self.event = event         # cal.Event of the calendar meeting happening now
         self.template = cfg.notes_template
@@ -251,6 +257,14 @@ class MeetingSession:
                          **({"event": {"title": self.event.title, "start": self.event.start, "attendees": self.event.attendees,
                                        "link": self.event.link}} if self.event is not None else {}))
 
+        if self.cfg.fast_safe_word and self.cfg.safe_word.strip() and self._mic is not None and self._own_transcriber:
+            try:
+                from .spotter import SafeWordSpotter, make_spotter_transcriber
+                self.spotter = SafeWordSpotter(self.cfg.safe_word, make_spotter_transcriber(self.cfg),
+                                               self.recent, self._spotted)
+                self.spotter.start()
+            except Exception as exc:  # the normal transcription still hears the word, just later
+                log.warning("fast safe word not started: %s", exc)
         self._threads = [
             threading.Thread(target=self._capture_loop, name="capture", daemon=True),
             threading.Thread(target=self._transcribe_loop, name="transcribe", daemon=True),
@@ -285,6 +299,11 @@ class MeetingSession:
         """Stop capture, finish transcription, write notes. Returns notes path."""
         self.phase = "transcribing"
         self._stop.set()
+        sp, self.spotter = self.spotter, None
+        if sp is not None:
+            sp.stop()
+            if hasattr(sp.transcriber, "close"):
+                sp.transcriber.close()
         for t in self._threads:
             while t.is_alive() and not self._abandon.is_set():
                 t.join(1.0)
@@ -459,7 +478,7 @@ class MeetingSession:
     # -- capture -------------------------------------------------------------
 
     def _capture_loop(self) -> None:
-        target = max(5, self.cfg.chunk_seconds) * TARGET_RATE
+        target = max(5, self.chunk_seconds()) * TARGET_RATE
         while not self._stop.wait(1.0):
             self._tick(target)
         self._tick(target, final=True)
@@ -475,6 +494,9 @@ class MeetingSession:
         if self.safe_word_at is not None:  # listening has stopped: throw audio away
             self._pend_mic, self._pend_sys, self._pend_len = [], [], 0
             return
+        if self._spot_cut is not None:     # the spotter heard the safe word
+            self._cut_pending_at(self._spot_cut)
+            return
 
         if self.is_paused():
             if not self._was_paused:
@@ -485,6 +507,7 @@ class MeetingSession:
             if self._wav is not None and n:
                 self._wav.write(np.zeros(n, np.int16), np.zeros(n, np.int16))  # keep timing, no sound
             self._emitted += n
+            self.recent.clear()
             if final:
                 self._emit_pending()
             return
@@ -499,6 +522,7 @@ class MeetingSession:
             self._pend_mic.append(mic)
             self._pend_sys.append(system)
             self._pend_len += n
+            self.recent.add(mic, system, (self._emitted + self._pend_len) / TARGET_RATE)
         if final:
             self._emit_pending()
         elif self._pend_len >= target:
@@ -519,6 +543,34 @@ class MeetingSession:
         self._pend_mic = [rest_m] if len(rest_m) else []
         self._pend_sys = [rest_s] if len(rest_s) else []
         self._pend_len = len(rest_m)
+
+    def chunk_seconds(self) -> int:
+        """On a GPU, Whisper is fast enough to take shorter pieces: the text,
+        live translation and assistant then follow the meeting more closely."""
+        from .whisperproc import state
+        if self.cfg.chunk_seconds == 30 and state().get("device") == "cuda":
+            return 12
+        return self.cfg.chunk_seconds
+
+    def _spotted(self, t: float) -> None:
+        if self.safe_word_at is None and self._spot_cut is None:
+            self._spot_cut = t
+
+    def _cut_pending_at(self, t: float) -> None:
+        """Keep the audio before the safe word for transcription, drop the rest."""
+        keep = int(round(t * TARGET_RATE)) - self._emitted
+        if keep > 0 and self._pend_len:
+            mic = np.concatenate(self._pend_mic)[:keep]
+            system = np.concatenate(self._pend_sys)[:keep]
+            self._queued_s += len(mic) / TARGET_RATE
+            self._jobs.put(ChunkJob(self._emitted / TARGET_RATE, mic, system))
+            self._emitted += len(mic)
+        self._pend_mic, self._pend_sys, self._pend_len = [], [], 0
+        self.recent.clear()
+        self.safe_word_at = t
+        self._spot_marked = True
+        self.transcript.add([Segment(t, t, "", "(recording stopped by safe word)")])
+        log.info("Safe word heard at %s: listening stopped for this meeting.", fmt_ts(t))
 
     def _mark(self, text: str) -> None:
         t = self._emitted / TARGET_RATE
@@ -557,14 +609,18 @@ class MeetingSession:
             self._maybe_live_notes()
 
     def _transcribe_chunk(self, job: ChunkJob) -> None:
-        if self.safe_word_at is not None:
+        if self.safe_word_at is not None and job.offset >= self.safe_word_at:
             return  # queued before detection, but it's after the safe word
         have_system = self._sys is not None
         segs = transcribe_pair(self.transcriber, self.cfg, job.mic, job.system, job.offset,
                                have_mic=self._mic is not None, have_system=have_system)
+        if self.safe_word_at is not None:  # the spotter cut inside this chunk
+            segs = [x for x in segs if x.start < self.safe_word_at]
         segs, cut = apply_safe_word(segs, self.cfg, labelled=self.cfg.speaker_labels and have_system)
+        if cut is not None and self._spot_marked:
+            segs = [x for x in segs if x.text != "(recording stopped by safe word)"]  # marked already
         if cut is not None:
-            self.safe_word_at = cut
+            self.safe_word_at = cut if self.safe_word_at is None else min(cut, self.safe_word_at)
             log.info("Safe word heard at %s: listening stopped for this meeting.", fmt_ts(cut))
         self.transcript.add(segs)
         if segs:
@@ -744,6 +800,10 @@ def write_notes_for(folder: Path, transcript_text: str, meta: MeetingMeta, cfg: 
     write_json(meta_path, data)
     if cfg.translate_to:
         translate_in_background(folder, cfg, cfg.translate_to)
+    if cfg.identify_speakers and cfg.keep_audio and (folder / "audio.wav").exists() \
+            and not (folder / "speakers.json").exists():
+        from .speakers import identify_in_background
+        identify_in_background(folder, cfg)
     if cfg.webhook_url:
         post_webhook(cfg.webhook_url, {"id": folder.name, "title": notes.title, "platform": meta.platform,
                                        "started_at": meta.started_at.isoformat(timespec="seconds"),
@@ -791,6 +851,8 @@ def resummarize(target: Path, cfg: Config, transcriber: Transcriber | None = Non
     text = load_transcript_text(transcript_path)
     if not text:
         raise RuntimeError(f"{transcript_path} is empty.")
+    from .speakers import labelled_transcript
+    text = labelled_transcript(folder, text)  # "Jari:" / "Speaker 2:" instead of "Others:" when known
     duration = float(data.get("duration_s") or 0.0)
     if not duration and meta_path.exists():  # interrupted session: estimate from the files
         duration = max(0.0, transcript_path.stat().st_mtime - started.timestamp())

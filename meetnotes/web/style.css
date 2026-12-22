@@ -183,12 +183,12 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 .md table { border-collapse: collapse; width: 100%; font-size: .92rem; }
 .md th, .md td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .md th { color: var(--muted); font-weight: 600; font-size: .82rem; }
-.tline { display: grid; grid-template-columns: 70px 56px 1fr; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: .93rem; }
+.tline { display: grid; grid-template-columns: 70px 92px 1fr; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: .93rem; }
 .tline .ts { font-family: var(--mono); font-size: .8rem; color: var(--faint); padding-top: 2px; }
-.tline .who { font-size: .78rem; font-weight: 650; color: var(--muted); padding-top: 2px; }
+.tline .who { font-size: .78rem; font-weight: 650; color: var(--muted); padding-top: 2px; overflow-wrap: anywhere; line-height: 1.25; }
 .tline .who.me { color: var(--accent); }
 .tline.note { color: var(--muted); font-style: italic; }
-@media (max-width: 560px) { .tline { grid-template-columns: 58px 1fr; } .tline .who { display: none; } }
+@media (max-width: 560px) { .tline { grid-template-columns: 58px 1fr; row-gap: 0; } .tline .who { grid-column: 2; padding-top: 0; } .tline .who:empty { display: none; } .tline > span:last-child { grid-column: 2; } }
 
 /* ask */
 .answer { white-space: pre-wrap; line-height: 1.6; }

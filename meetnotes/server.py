@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__, config as config_mod, live, service
 from .config import Config, state_dir
+from .speakers import labels as speaker_labels
 from .translate import LANGUAGES, translations
 
 log = logging.getLogger("meetnotes")
@@ -530,7 +531,8 @@ class App:
                 "transcript": read("transcript.md"), "live_notes": read("live-notes.md"),
                 "my_notes": read("my-notes.md"), "has_screen": (folder / "screen.mp4").exists(),
                 "has_audio": self._audio_ready(mid, folder),
-                "translations": translations(folder)}
+                "translations": translations(folder),
+                "speakers": speaker_labels(folder)}
 
     def _audio_ready(self, mid: str, folder: Path) -> bool:
         wav, m4a = folder / "audio.wav", folder / "audio.m4a"
@@ -818,6 +820,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/update":
             from .update import check
             return self._json(200, check(app.cfg.update_url))
+        if path == "/api/gpu":
+            from .gpu import status
+            return self._json(200, status(app.cfg))
         if path == "/api/speech":
             from .whisperproc import info
             return self._json(200, info(app.cfg))
@@ -938,6 +943,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/update/check":
             from .update import check
             return self._json(200, check(app.cfg.update_url, force=True))
+        if path == "/api/gpu/install":
+            if self.lan:
+                raise ValueError("only on the computer")
+            from .gpu import install_in_background
+            return self._json(202, {"started": install_in_background(app.cfg)})
         if path == "/api/speech/test":
             from .whisperproc import test_in_background
             return self._json(202, {"started": test_in_background(app.cfg)})
@@ -995,6 +1005,17 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             app.summarize(m.group(1))
             return self._json(202, {"started": m.group(1)})
+        m = re.fullmatch(r"/api/meetings/([^/]+)/speakers", path)
+        if m:
+            from .speakers import identify_in_background
+            folder = app.meeting_folder(m.group(1))
+            if not (folder / "audio.wav").exists():
+                raise ValueError("this meeting has no audio to tell voices apart")
+            meta = json.loads((folder / "meta.json").read_text()) if (folder / "meta.json").exists() else {}
+            if meta.get("speakers_status") == "running":
+                return self._json(202, {"started": False})
+            identify_in_background(folder, app.cfg)
+            return self._json(202, {"started": True})
         m = re.fullmatch(r"/api/meetings/([^/]+)/translate", path)
         if m:
             from .session import translate_in_background

@@ -15,6 +15,7 @@ def check(name, ok, detail=""):
 
 APP, PHONE, MOCK, CAL, HOOK = 47960, 47961, 47970, 47972, 47973
 ENV = {**os.environ, "MEETNOTES_STATE_DIR": str(D / "state"), "MEETNOTES_E2E_TRANSCRIBER": str(D / "script.txt"),
+       "MEETNOTES_E2E_SPOTTER": str(D / "spot.txt"),
        "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{MOCK}", "ANTHROPIC_API_KEY": "e2e-key", "PYTHONPATH": str(ROOT),
        "XDG_CONFIG_HOME": str(D / "xdgconfig"),
        # the PulseAudio client finds its server and cookie through XDG_CONFIG_HOME; keep the real ones
@@ -199,6 +200,13 @@ const {{ chromium }} = require("playwright");
         check("requests use fallbacks + beta header", all(r["body"].get("fallbacks") == "default" and "server-side-fallback" in r["headers"].get("anthropic-beta", "") for r in reqs), "")
         check("webhook received the notes", wait(lambda: HOOKS and HOOKS[-1]["notes"]["title"], 10), HOOKS[-1:] if HOOKS else "none")
         check("briefing marked as used", api(f"/api/briefings/{b['id']}")[1].get("used_by") == folder.name)
+        # the other voices are told apart after the meeting (real voice models, local)
+        spk_done = wait(lambda: json.loads((folder / "meta.json").read_text()).get("speakers_status") in ("done", "failed", "skipped"), 180)
+        spk_meta = json.loads((folder / "meta.json").read_text())
+        spk = json.loads((folder / "speakers.json").read_text()) if (folder / "speakers.json").exists() else {}
+        check("speakers told apart by voice after the meeting", spk_done and spk_meta.get("speakers_status") == "done"
+              and spk.get("lines") and len(spk.get("segments", [])) >= 3, (spk_meta.get("speakers_status"), spk_meta.get("speakers_error")))
+        check("speaker named from the conversation", spk.get("names") == {"1": "Jari Kontio"}, spk.get("names"))
 
     # ================================================================ manual recording, pause, safe word
     script(*["Aloitetaan manuaalinen testi ja käydään asiat läpi rauhassa."] * 20)
@@ -210,10 +218,17 @@ const {{ chromium }} = require("playwright");
     check("pause shows as paused", wait(lambda: api("/api/status")[1].get("state") == "paused", 6))
     script(*["SALAINEN asia jota ei saa tallentaa."] * 20)
     play("speakers", "others.wav"); time.sleep(2)
-    script(*["okei omerta"] * 20)
+    script(*["jatketaan vielä hetki"] * 20)   # the 8 s transcription never hears the word: only the fast spotter does
     api("/api/pause", {"on": False})
     check("resume", wait(lambda: api("/api/status")[1].get("state") == "recording", 6))
-    play("micsink", "me.wav"); time.sleep(1); play("micsink", "me.wav")
+    play("micsink", "me.wav"); time.sleep(3)
+    (D / "spot.txt").write_text("okei omerta", encoding="utf-8")
+    t_said = time.monotonic()
+    play("micsink", "me.wav")
+    stopped = wait(lambda: api("/api/status")[1].get("state") != "recording", 20)
+    took = time.monotonic() - t_said
+    check("fast safe word stops listening within seconds", stopped and took < 9, round(took, 1))
+    play("micsink", "me.wav")
     f2 = (Path(D / "notes") / st2["folder_id"]) if st2 and st2.get("folder_id") else None
     ended = wait(lambda: api("/api/status")[1].get("state") in ("watching", "auto-off") and f2 and (f2 / "meta.json").exists()
                  and json.loads((f2 / "meta.json").read_text()).get("status") in ("done", "transcribed", "too_short"), 90)
@@ -273,6 +288,8 @@ const {{ chromium }} = require("playwright");
   await p.click("#copy"); out.clip = (await p.evaluate(() => navigator.clipboard.readText())).slice(0, 20);
   await p.click("[data-tab=transcript]");
   out.copyLabel = await p.textContent("#copy");
+  out.speakerLabels = await p.$$eval(".tline .who", (w) => [...new Set(w.map((x) => x.textContent))]);
+  out.statsLine = (await p.textContent(".stats")).replace(/\s+/g, " ");
   await p.click("#copy"); out.clipText = (await p.evaluate(() => navigator.clipboard.readText())).slice(0, 200);
   await p.setViewportSize({{ width: 1200, height: 500 }});
   await p.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
@@ -341,8 +358,9 @@ const {{ chromium }} = require("playwright");
           [(f, f.stat().st_size) for f in _m4a])
     check("copy puts notes on the clipboard", (ui.get("clip") or "").startswith("# Kontio"), ui.get("clip"))
     check("copy on the transcript tab copies the transcript", ui.get("copyLabel") == "Kopioi teksti"
-          and re.match(r"\[00:00:\d\d\] (Minä|Muut): ", ui.get("clipText") or "") is not None, (ui.get("copyLabel"), ui.get("clipText")))
+          and re.match(r"\[00:00:\d\d\] (Minä|Muut|Jari Kontio|Puhuja \d): ", ui.get("clipText") or "") is not None, (ui.get("copyLabel"), ui.get("clipText")))
     check("no copy button on the video tab", ui.get("copyHiddenOnVideo") is True)
+    check("transcript shows the speaker's name", "Jari Kontio" in (ui.get("speakerLabels") or []) and "Minä" in (ui.get("speakerLabels") or []), ui.get("speakerLabels"))
     check("copy button stays in view when scrolled down the transcript", ui.get("copyVisible") is True)
     check("delete with in-page confirmation", ui.get("deleted") == 1, ui.get("deleted"))
     check("tasks from notes listed", ui.get("tasks") and "Lähetä raportti" in ui["tasks"], ui.get("tasks"))

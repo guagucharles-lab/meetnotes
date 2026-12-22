@@ -277,6 +277,8 @@ class IsolatedTranscriber:
         env.setdefault("HF_HUB_DISABLE_XET", "1")
         env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         env["MEETNOTES_WORKER_LOG"] = str(worker_log_path())
+        from .gpu import worker_env
+        env = worker_env(env)  # where NVIDIA's CUDA libraries are, if installed
         try:  # keep the log small: start over when it passes 2 MB
             if worker_log_path().stat().st_size > 2_000_000:
                 worker_log_path().unlink()
@@ -466,6 +468,8 @@ def _worker(port: int, token: str) -> int:
         try:
             if op == "load":
                 args = msg[1]
+                from .gpu import add_dll_dirs
+                add_dll_dirs()
                 if fake:
                     from ._testing import FakeWhisper
                     model = FakeWhisper(fake, **args)

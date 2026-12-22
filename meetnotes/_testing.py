@@ -103,3 +103,25 @@ class FakeWhisper:
             time.sleep(3600)
         secs = len(samples) / RATE
         return [Segment(offset, offset + secs, speaker, f"[{self.model_size}/{self.device}] puhetta", 0.1)]
+
+
+class ScriptSpotter:
+    """Stands in for the fast safe word model in end-to-end tests
+    (MEETNOTES_E2E_SPOTTER): when the test writes a phrase into the file, the
+    next loud stretch of your mic "says" it."""
+
+    def __init__(self, path: str) -> None:
+        self.path = Path(path)
+
+    def transcribe(self, samples, offset: float, speaker: str = "") -> list[Segment]:
+        try:
+            text = self.path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return []
+        if not text or float(np.abs(samples.astype(np.float32)).mean()) < 300:
+            return []
+        self.path.write_text("", encoding="utf-8")
+        return [Segment(offset + 1.0, offset + 1.6, speaker or "Me", text, 0.05)]
+
+    def close(self) -> None:
+        pass

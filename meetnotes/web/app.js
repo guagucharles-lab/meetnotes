@@ -138,26 +138,41 @@ function markdown(md) {
   return out.join("\n");
 }
 // The transcript as plain text to paste anywhere: "[00:01:02] Minä: …".
-function plainTranscript(text) {
+// "muut 62 %" split by voice when the speakers were told apart: "Jari 40 %, Puhuja 2 22 %".
+function othersTalk(stats, spk) {
+  const talk = (spk && spk.talk) || [];
+  const total = talk.reduce((n, x) => n + x.seconds, 0);
+  if (!total || talk.length < 2) return `muut <b>${stats.talk_others_pct} %</b>`;
+  return talk.map((x) => `${esc(x.label)} <b>${Math.round(stats.talk_others_pct * x.seconds / total)} %</b>`).join(", ");
+}
+// Who said a line: "Minä", a recognised voice ("Jari Kontio", "Puhuja 2") or "Muut".
+function speakerLabel(ts, who, spk) {
+  if (who === "Me") return "Minä";
+  const named = spk && spk.lines && (spk.who || "Others") === (who || "") ? spk.lines[ts] : "";
+  if (named) return named;
+  return who === "Others" ? "Muut" : "";
+}
+function plainTranscript(text, spk) {
   const out = [];
   for (const line of String(text || "").split(/\r?\n/)) {
     const m = line.match(/^\[(\d\d:\d\d:\d\d)\]\s*(?:(Me|Others):)?\s*(.*)$/);
     if (!m) continue;
-    const who = m[2] === "Me" ? "Minä: " : m[2] === "Others" ? "Muut: " : "";
+    const label = /^\(.*\)$/.test(m[3]) ? "" : speakerLabel(m[1], m[2] || "", spk);
+    const who = label ? label + ": " : "";
     out.push(`[${m[1]}] ${who}${m[3]}`);
   }
   return out.join("\n");
 }
-function transcriptHtml(text) {
+function transcriptHtml(text, spk) {
   const rows = [];
   for (const line of String(text || "").split(/\r?\n/)) {
     const m = line.match(/^\[(\d\d:\d\d:\d\d)\]\s*(?:(Me|Others):)?\s*(.*)$/);
     if (!m) continue;
     const [, ts, who, said] = m;
     const note = /^\(.*\)$/.test(said);
-    const label = who === "Me" ? "Minä" : who === "Others" ? "Muut" : "";
+    const label = note ? "" : speakerLabel(ts, who || "", spk);
     const sayNote = note ? { "(recording paused)": "Tauko alkoi", "(recording resumed)": "Tauko päättyi", "(recording stopped by safe word)": "Kuuntelu lopetettu turvasanalla" }[said] || said : said;
-    rows.push(`<div class="tline${note ? " note" : ""}"><span class="ts">${ts}</span><span class="who${who === "Me" ? " me" : ""}">${label}</span><span>${esc(sayNote)}</span></div>`);
+    rows.push(`<div class="tline${note ? " note" : ""}"><span class="ts">${ts}</span><span class="who${who === "Me" ? " me" : ""}">${esc(label)}</span><span>${esc(sayNote)}</span></div>`);
   }
   return rows.join("") || '<p class="muted">Ei tekstiä.</p>';
 }
@@ -686,13 +701,18 @@ async function viewMeeting(main, id) {
   if (m.has_screen) tabs.push(["video", "Video"]);
   const stats = meta.stats || {};
   const statsHtml = stats.talk_me_pct == null ? "" : `<div class="stats">
-      <span>Puheaika: minä <b>${stats.talk_me_pct} %</b>, muut <b>${stats.talk_others_pct} %</b></span>
+      <span>Puheaika: minä <b>${stats.talk_me_pct} %</b>, ${othersTalk(stats, m.speakers)}</span>
       <span>Kysymyksiä: minä <b>${stats.questions_me}</b>, muut <b>${stats.questions_others}</b></span>
       <span>Pisin monologi: <b>${fmtClock(stats.longest_monologue_me_s)}</b> / <b>${fmtClock(stats.longest_monologue_others_s)}</b></span>
       ${stats.words_per_minute ? `<span>Tahti <b>${stats.words_per_minute}</b> sanaa/min</span>` : ""}
     </div><div class="bar" aria-hidden="true"><i style="width:${stats.talk_me_pct}%"></i></div>`;
   const chapters = (m.notes_json && m.notes_json.chapters) || [];
   const trs = m.translations || {};
+  const spkStatus = meta.speakers_status || "";
+  const canIdentify = m.has_audio && !(m.speakers && m.speakers.lines) && /\] Others: /.test(m.transcript || "") ;
+  const speakersHtml = spkStatus === "running" ? `<p class="hint" id="spk-status">Tunnistetaan puhujia äänen perusteella…</p>`
+    : canIdentify && spkStatus !== "skipped" ? `<p class="hint">${spkStatus === "failed" ? `Puhujien tunnistus epäonnistui: ${esc(meta.speakers_error || "")}. ` : "Muut osallistujat voidaan erottaa toisistaan äänen perusteella. "}
+        <button type="button" class="btn small" id="spk-go">Tunnista puhujat</button></p>` : "";
   let viewLang = "";
   const notesText = () => (viewLang && trs[viewLang] && trs[viewLang].notes) || m.notes;
   const transcriptText = () => (viewLang && trs[viewLang] && trs[viewLang].transcript) || m.transcript;
@@ -703,7 +723,7 @@ async function viewMeeting(main, id) {
   main.innerHTML = `
     <a class="back" href="#/meetings">‹ Kokoukset</a>
     <div class="page-head"><div><h1>${esc(title)}</h1>
-      <div class="muted small">${esc([fmtDate(meta.started_at), fmtDuration(meta.duration_s), platformName(meta.platform), meta.briefing_title ? "valmistelu: " + meta.briefing_title : ""].filter(Boolean).join(" · "))}</div>${statsHtml}</div>
+      <div class="muted small">${esc([fmtDate(meta.started_at), fmtDuration(meta.duration_s), platformName(meta.platform), meta.briefing_title ? "valmistelu: " + meta.briefing_title : ""].filter(Boolean).join(" · "))}</div>${statsHtml}${speakersHtml}</div>
       <div class="actions" style="margin:0">${hasNotes ? `<a class="btn small" id="mail" href="#">Sähköposti</a>` : ""}</div></div>
     ${m.has_audio ? `<div class="audio-row card">
       <audio id="rec-audio" controls preload="none" src="/api/meetings/${encodeURIComponent(id)}/audio.m4a?t=${encodeURIComponent(TOKEN)}"></audio>
@@ -737,7 +757,7 @@ async function viewMeeting(main, id) {
       : k === "video" ? `<video class="screen" controls preload="metadata" playsinline
           src="/api/meetings/${encodeURIComponent(id)}/screen.mp4?t=${encodeURIComponent(TOKEN)}"></video>
           <p class="hint" style="margin-top:8px">Näyttö ja kokouksen ääni. Tiedosto: screen.mp4 kokouksen kansiossa.</p>`
-      : transcriptHtml(transcriptText());
+      : transcriptHtml(transcriptText(), m.speakers);
   };
   main.querySelectorAll("[data-lang]").forEach((b) => (b.onclick = () => {
     viewLang = b.dataset.lang;
@@ -755,6 +775,12 @@ async function viewMeeting(main, id) {
     } catch (err) { toast("Ei onnistunut: " + err.message); $("#tr-go").disabled = false; }
   };
   if (meta.translating) pollTranslate(id);
+  if ($("#spk-go")) $("#spk-go").onclick = async () => {
+    $("#spk-go").disabled = true;
+    try { await api(`/api/meetings/${encodeURIComponent(id)}/speakers`, {}); toast("Tunnistetaan puhujia"); route(); }
+    catch (err) { toast("Ei onnistunut: " + err.message); $("#spk-go").disabled = false; }
+  };
+  if (spkStatus === "running") pollSpeakers(id);
   const toSecs = (ts) => ts.split(":").reduce((a, x) => a * 60 + Number(x), 0);
   main.addEventListener("click", (e) => {
     const ts = e.target.closest && e.target.closest(".tline .ts");
@@ -790,10 +816,10 @@ async function viewMeeting(main, id) {
     if (row) { row.closest(".tline").scrollIntoView({ block: "center" }); row.closest(".tline").style.background = "var(--accent-soft)"; }
   }));
   $("#copy").onclick = async () => {
-    const text = curTab === "transcript" ? plainTranscript(transcriptText())
+    const text = curTab === "transcript" ? plainTranscript(transcriptText(), m.speakers)
       : curTab === "mine" ? m.my_notes
       : curTab === "live" ? m.live_notes
-      : hasNotes ? notesText() : plainTranscript(transcriptText());
+      : hasNotes ? notesText() : plainTranscript(transcriptText(), m.speakers);
     try { await navigator.clipboard.writeText(text); toast("Kopioitu leikepöydälle"); }
     catch { const r = document.createRange(); r.selectNodeContents($("#content")); getSelection().removeAllRanges(); getSelection().addRange(r); toast("Valitse ja kopioi (Ctrl+C)"); }
   };
@@ -823,6 +849,17 @@ function notesMissing(meta, id) {
     <p class="hint" style="margin-top:8px">Jos tekstiä ei ole, se tehdään ensin äänitiedostosta.</p>`;
 }
 
+let spkPoll = null;
+function pollSpeakers(id) {
+  clearInterval(spkPoll);
+  spkPoll = setInterval(async () => {
+    if (!location.hash.startsWith("#/meetings/")) return clearInterval(spkPoll);
+    try {
+      const m = await api("/api/meetings/" + encodeURIComponent(id));
+      if (m.meta.speakers_status !== "running") { clearInterval(spkPoll); if (m.speakers && m.speakers.lines) toast("Puhujat tunnistettu"); route(); }
+    } catch { clearInterval(spkPoll); }
+  }, 4000);
+}
 let trPoll = null;
 function pollTranslate(id) {
   clearInterval(trPoll);
@@ -1061,6 +1098,7 @@ async function viewSettings(main) {
       <section class="card" id="speech-card">
         <h2>Puheentunnistus</h2>
         <div id="speech-body" class="muted small">Haetaan tilaa…</div>
+        <div id="gpu-body" class="small" style="margin-top:10px"></div>
         <div class="actions"><button type="button" class="btn small" id="sp-test">Testaa nyt</button><button type="button" class="btn small" id="sp-log">Näytä loki</button><button type="button" class="btn small" id="sp-reset" hidden>Kokeile alkuperäistä asetusta</button></div>
         <div id="sp-log-box" hidden><pre class="log" id="sp-log-text"></pre><div class="actions"><button type="button" class="btn small" id="sp-copy">Kopioi loki</button></div></div>
         <p class="hint" style="margin-top:10px">Puheentunnistus toimii omassa erillisessä prosessissaan. Jos se kaatuu, sovellus vaihtaa itse varmempaan asetukseen ja jatkaa samasta kohdasta.</p>
@@ -1274,6 +1312,33 @@ async function viewSettings(main) {
     try { const d = await api("/api/speech"); drawSpeech(d); return d; } catch (e) { $("#speech-body").textContent = e.message; }
   };
   loadSpeech();
+  let gpuPoll = null;
+  const drawGpu = (g) => {
+    const el = $("#gpu-body"); if (!el) return;
+    if (!g.present) { el.innerHTML = ""; return; }
+    if (g.installing) {
+      el.innerHTML = `<p><strong>${g.step === "testing" ? "Testataan näytönohjainta…" : "Ladataan NVIDIA:n kirjastoja (noin 1,3 Gt)…"}</strong> Voit käyttää sovellusta sillä välin.</p>`;
+      return;
+    }
+    if (g.device === "cuda") { el.innerHTML = `<p>Näytönohjain on käytössä: puheentunnistus on moninkertaisesti nopeampi, ja teksti seuraa kokousta tiiviimmin.</p>`; return; }
+    el.innerHTML = `${g.error ? `<div class="banner error small" style="margin-bottom:8px">Näytönohjainta ei saatu käyttöön: ${esc(g.error)}</div>` : ""}
+      <p>Koneessasi on NVIDIA-näytönohjain, mutta puheentunnistus käyttää nyt suoritinta. Näytönohjaimella se on noin 5–10 kertaa nopeampi.</p>
+      ${onComputer ? `<div class="actions"><button type="button" class="btn small primary" id="gpu-on">Ota näytönohjain käyttöön</button></div>
+      <p class="hint">Lataa NVIDIA:n ilmaiset CUDA-kirjastot (noin 1,3 Gt) vain Meetnotesin käyttöön. Jos näytönohjain ei toimi, sovellus jatkaa suorittimella kuten ennenkin.</p>` : ""}`;
+    $("#gpu-on") && ($("#gpu-on").onclick = async () => {
+      try { await api("/api/gpu/install", {}); toast("Lataus alkoi"); watchGpu(); } catch (e) { toast("Ei onnistunut: " + e.message); }
+    });
+  };
+  const loadGpu = async () => { try { const g = await api("/api/gpu"); drawGpu(g); return g; } catch { return null; } };
+  const watchGpu = () => {
+    clearInterval(gpuPoll);
+    gpuPoll = setInterval(async () => {
+      if (!$("#gpu-body")) return clearInterval(gpuPoll);
+      const g = await loadGpu();
+      if (g && !g.installing) { clearInterval(gpuPoll); loadSpeech(); toast(g.device === "cuda" ? "Näytönohjain käytössä" : "Näytönohjain ei käynnistynyt"); }
+    }, 3000);
+  };
+  loadGpu().then((g) => g && g.installing && watchGpu());
   const watchSpeech = () => {
     clearInterval(speechPoll);
     speechPoll = setInterval(async () => {

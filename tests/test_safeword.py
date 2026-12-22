@@ -155,3 +155,74 @@ def test_watch_loop_ends_session_on_safe_word(tmp_path, monkeypatch):
     t0 = time.monotonic()
     reason = cli._run_session(Config(notes_dir=str(tmp_path)), "x", "Zoom", lambda s: None)
     assert reason == "safe word" and time.monotonic() - t0 < 2
+
+
+class SpotterWhisper:
+    """Fast model stand-in: hears the word in any window that reaches 8.5 s."""
+
+    def __init__(self):
+        self.windows = []
+
+    def transcribe(self, samples, offset, speaker=""):
+        self.windows.append((offset, len(samples) / TARGET_RATE))
+        end = offset + len(samples) / TARGET_RATE
+        if offset <= 8.2 < end:
+            return [Segment(8.2, 8.8, "Me", "Omerta.", 0.05)]
+        return [Segment(offset, end, "Me", "puhetta", 0.05)]
+
+
+class QuietMainWhisper(ScriptedTranscriber):
+    """The 30 s transcription never says the word: only the spotter hears it."""
+
+    def transcribe(self, samples, offset, speaker=""):
+        self.calls.append((offset, speaker))
+        end = offset + len(samples) / TARGET_RATE
+        return [Segment(t, t + 0.5, speaker, f"{speaker} {t:.0f}") for t in np.arange(offset, end, 1.0)]
+
+
+def test_spotter_stops_listening_within_seconds(tmp_path):
+    from meetnotes.spotter import SafeWordSpotter
+    cfg = Config(notes_dir=str(tmp_path / "notes"), chunk_seconds=30, transcribe_mode="separate")
+    main = QuietMainWhisper()
+    s = session_mod.MeetingSession(cfg, "Board meeting", transcriber=main)
+    mic, system = Tone("mic", 1000), Tone("system", 200)   # you speak, the speakers are quiet
+    s._mic, s._sys = mic, system
+    s._wav = audio_mod.StereoWavWriter(s.dir / "audio.wav")
+    fast = SpotterWhisper()
+    spot = SafeWordSpotter("omerta", fast, s.recent, s._spotted)
+    target = 30 * TARGET_RATE
+    stopped_at = None
+    for second in range(1, 21):
+        mic.feed(1), system.feed(1)
+        s._tick(target)
+        if second % 2 == 0:
+            spot.check()                  # every two seconds, like the spotter thread
+        if s.safe_word_at is not None and stopped_at is None:
+            stopped_at = second
+        while not s._jobs.empty():
+            s._transcribe_chunk(s._jobs.get())
+    s._tick(target, final=True)
+    while not s._jobs.empty():
+        s._transcribe_chunk(s._jobs.get())
+
+    assert s.safe_word_at == 8.2
+    assert stopped_at is not None and stopped_at <= 12   # seconds, not the 30 s chunk
+    text = s.transcript.text()
+    assert "(recording stopped by safe word)" in text
+    assert "Me 7" in text                                  # what you said before it is kept
+    assert not any(x.start >= 8.2 and x.text != "(recording stopped by safe word)" for x in s.transcript.segments)
+    assert text.count("(recording stopped by safe word)") == 1
+
+
+def test_spotter_ignores_the_others_and_silence(tmp_path):
+    from meetnotes.spotter import RecentAudio, SafeWordSpotter
+    recent = RecentAudio()
+    hits = []
+    fast = SpotterWhisper()
+    spot = SafeWordSpotter("omerta", fast, recent, hits.append)
+    one = np.ones(TARGET_RATE * 10, np.int16)
+    recent.add(one * 100, one * 1000, 10.0)          # speakers loud, mic quiet: the others talk
+    assert spot.check() is False and fast.windows == []
+    recent.add(one[:TARGET_RATE] * 2000, one[:TARGET_RATE] * 3000, 11.0)
+    assert spot.check() is False and fast.windows == []   # mic louder in level but speakers louder still
+    assert hits == []

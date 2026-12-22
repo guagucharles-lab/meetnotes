@@ -40,6 +40,9 @@ def respond(req):
             "followups_from_last_time": [{"item": "Lähetä raportti", "status": "open", "note": "ei mainittu"}] if prev else [],
             "sections": [{"title": "Asiakkaan tarpeet", "items": ["Toimitus tammikuussa"]}] if tmpl_sales else [],
         }, ensure_ascii=False)
+    if "speakers" in props and "put names on the voices" in system:  # naming the voices
+        n = len(set(re.findall(r"\] Speaker (\d+):", last)))
+        return json.dumps({"speakers": [{"speaker": 1, "name": "Jari Kontio", "evidence": "puhuu hinnasta"}] if n else []})
     if "lines" in props and "translate meeting transcript lines" in system:  # transcript translation
         items = json.loads(last)["lines"]
         return json.dumps({"lines": [{"id": x["id"], "text": "EN: " + x["text"]} for x in items]}, ensure_ascii=False)
